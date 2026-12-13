@@ -24,6 +24,12 @@ RATE_LOG_INTERVAL = 10.0  # CSI 수신율을 로그로 남기는 간격(초)
 MIN_CSI_RATE = 50.0  # 초당 이보다 적게 들어오면 경고 (격자 10ms, 보간 한도 200ms)
 
 CSI_PATTERN = re.compile(r"\[(.*)\]")
+# CSI 입력은 int8 I/Q라 정밀도가 낮다. 전체 정밀도(소수점 16자리) 그대로 보내면
+# 레코드가 ~2.4KB(JSON)로 커져 PostgreSQL/Kafka 디스크를 금방 채우므로 반올림한다.
+# 진폭 0.01, 위상 0.001rad(진폭 128에서 I/Q 한 칸 ≈ 0.008rad)이면 정보 손실은 없는 셈이다.
+# 키/형식(amplitudes, phases 각 64개 실수 목록)은 그대로라 예전 행과 함께 읽힌다.
+AMPLITUDE_DECIMALS = 2
+PHASE_DECIMALS = 3
 
 
 def parse_csi(line: str) -> dict | None:
@@ -41,8 +47,8 @@ def parse_csi(line: str) -> dict | None:
     real = csi_raw[1::2]
     pairs = list(zip(imaginary, real))
     return {
-        "amplitudes": [sqrt(i**2 + r**2) for i, r in pairs],
-        "phases": [atan2(i, r) for i, r in pairs],
+        "amplitudes": [round(sqrt(i**2 + r**2), AMPLITUDE_DECIMALS) for i, r in pairs],
+        "phases": [round(atan2(i, r), PHASE_DECIMALS) for i, r in pairs],
     }
 
 
