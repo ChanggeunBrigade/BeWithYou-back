@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore: ["**.md", "LICENSE.md"]
   workflow_dispatch:
 
 permissions:
@@ -17,7 +18,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -26,15 +27,19 @@ jobs:
           # 파이썬 버전은 uv가 .python-version(3.11)을 읽어 맞춘다
           enable-cache: true
           cache-dependency-glob: uv.lock
-          # linux x86의 기본 torch 휠은 CUDA 패키지까지 약 2GB를 받는다.
-          # 내려받은 휠을 캐시에 남겨(prune 안 함) 다음 실행에서 PyPI에서 다시 받지 않게 한다
-          prune-cache: false
 
-      - name: Install dependencies
-        run: uv sync --frozen --group dev
+      # linux x86의 기본 torch 휠은 CUDA 패키지까지 약 5GB를 설치한다. 테스트는 CPU만 쓰므로
+      # uv.lock의 나머지 패키지는 그대로 두고 torch만 같은 버전의 CPU 휠(약 1GB)로 받는다
+      - name: Install dependencies (CPU-only torch)
+        run: |
+          uv venv
+          uv export --frozen --group dev --no-hashes --no-emit-project --prune torch -o requirements-ci.txt
+          uv pip install -r requirements-ci.txt
+          torch_version=$(awk '/^name = "torch"$/ {getline; gsub(/[^0-9.]/, ""); print}' uv.lock)
+          uv pip install "torch==${torch_version}" --index-url https://download.pytorch.org/whl/cpu
 
       - name: Test
-        run: uv run --frozen pytest
+        run: uv run --no-sync pytest
 
       - name: Lint
-        run: uv run --frozen ruff check src tests
+        run: uv run --no-sync ruff check src tests
