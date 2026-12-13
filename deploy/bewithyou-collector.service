@@ -1,9 +1,15 @@
 # 센서 수집(audio.py, esp.py). 설치:
 #   sudo cp deploy/bewithyou-*.service /etc/systemd/system/ && sudo systemctl daemon-reload
 #   sudo systemctl enable --now bewithyou-collector bewithyou-alerter
+#
+# 라즈베리파이에는 RTC가 없어 부팅 직후 시계가 틀리다 (fake-hwclock은 마지막 종료 시각으로
+# 맞춘다). 그대로 수집하면 레코드 ts/time이 과거로 찍히므로 NTP 동기화 후에 시작한다.
+# time-sync.target은 systemd-time-wait-sync.service가 켜져 있어야 실제로 동기화를 기다린다:
+#   sudo systemctl enable systemd-time-wait-sync.service
+# (README와 deploy/systemd-time-wait-sync.service.d/ 참고)
 [Unit]
 Description=BeWithYou sensor collector
-After=network-online.target docker.service
+After=network-online.target docker.service time-sync.target
 Wants=network-online.target
 
 [Service]

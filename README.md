@@ -35,18 +35,53 @@ opencv.py ────┘                         └─ PostgreSQL audio / tcpd
 sudo cp deploy/99-bewithyou-nonlocal-bind.conf /etc/sysctl.d/
 sudo sysctl --system
 
+# 라즈베리파이에는 RTC가 없으므로 시각이 맞춰진 뒤에 수집/추론을 시작한다.
+# (인터넷이 없으면 10분 기다린 뒤 그대로 시작한다. `timedatectl`로 동기화 여부 확인)
+sudo mkdir -p /etc/systemd/system/systemd-time-wait-sync.service.d
+sudo cp deploy/systemd-time-wait-sync.service.d/bewithyou-timeout.conf \
+    /etc/systemd/system/systemd-time-wait-sync.service.d/
+sudo systemctl enable systemd-time-wait-sync.service
+
 sudo cp deploy/bewithyou-*.service deploy/bewithyou-*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bewithyou-collector bewithyou-alerter bewithyou-retention.timer
 ```
 
+알리미 유닛은 저장소 루트에 `model.pt`가 없으면 시작하지 않는다. 학습한 `model.pt`를 복사한 뒤
+`sudo systemctl restart bewithyou-alerter`를 실행한다.
+
 알림 브로커 주소/계정/TLS, 알림 최소 간격(`ALERT_COOLDOWN`), 알림 판정 기준
 (`ALERT_WINDOW`/`ALERT_VOTES`: 최근 10번 추론 중 5번 이상 낙상)은 `.env`로 설정한다.
-TLS나 계정 없이 외부 브로커로 보내면 `alerter.py`가 시작할 때 경고를 남긴다.
+
+### 알림 규약 (MQTT)
+
+앱(BeWithYou-front)은 "감지기 연결 설정"에 넣은 기기 ID의 토픽만 구독한다.
+`DEVICE_ID`(기본: 호스트명)와 앱의 기기 ID가 같아야 한다.
+
+| 토픽 | 설정 | 페이로드 (JSON) |
+|---|---|---|
+| `bewithyou/<DEVICE_ID>/alert` | QoS 1, 만료 `ALERT_EXPIRY`초 | `{"v":1,"type":"fall","device":"<id>","ts":<감지 시각 epoch 초>}` |
+| `bewithyou/<DEVICE_ID>/status` | QoS 1, retained | `{"v":1,"device":"<id>","status":"online"\|"degraded"\|"offline","reason":<문자열 또는 null>,"ts":<epoch 초>}` |
+
+- `status`는 상태가 바뀔 때와 `STATUS_INTERVAL`(기본 30초)마다 보낸다. 센서 데이터가 5초 넘게
+  끊기는 등 추론을 못 하면 `degraded`, 프로세스가 죽거나 연결이 끊기면 브로커가 `offline`(Last Will)을 보낸다.
+- 연결이 끊긴 동안의 알림은 `ALERT_EXPIRY`초가 지나면 버린다. 앱도 `ts`가 120초 넘게 지난 알림은 무시한다.
+- `MQTT_HOST`는 기본값이 없다. localhost가 아닌 브로커에 `MQTT_TLS=true`와 `MQTT_USER`가 없으면
+  `alerter.py`는 오류를 남기고 시작하지 않는다 (`MQTT_ALLOW_INSECURE=true`로 임시 허용).
+- 로컬 Mosquitto(`mosquitto.conf`)는 익명 접속을 허용하므로 tailnet 안의 누구나 발행할 수 있다.
+
+### 데이터 보존
 
 `bewithyou-retention.timer`가 매일 오래된 데이터를 지운다 (`src/retention.py`).
-카메라 프레임은 14일(`VIDEO_RETENTION_DAYS`), 오디오/CSI는 30일(`SIGNAL_RETENTION_DAYS`)이
+카메라 프레임(`VIDEO_RETENTION_DAYS`)과 오디오/CSI(`SIGNAL_RETENTION_DAYS`)는 기본 3일이
 지나면 지우되, 라벨 앞뒤 10초(`LABEL_MARGIN_SECONDS`) 데이터는 학습용으로 남긴다.
+CSI만 하루 약 8GB가 쌓이므로 **라벨링은 보존 기간 안에** 해야 한다.
+
+- 디스크 여유 공간이 `DISK_MIN_FREE_PERCENT`(기본 10%) 아래면 오류 로그를 남기고 보존 기간을
+  `LOW_DISK_RETENTION_DAYS`(기본 1일)로 줄인다.
+- 지운 공간은 다시 쓰이지만 파일 크기는 줄지 않는다. 디스크를 돌려받으려면 `VACUUM FULL`(테이블 잠금)이 필요하다.
+- Kafka는 실시간 추론용 중계일 뿐이라 최근 10분(파티션당 64MB)만 `kafka-data` 볼륨에 둔다.
+- `audio.py`는 입력 스트림이 멈추거나 5초 동안 콜백이 없으면 종료하고 `start.py`가 다시 띄운다.
 
 `esp.py`는 CSI가 계속 나오도록 기본 게이트웨이(공유기)로 10ms 간격 ping을 보내고
 (`CSI_PING_TARGET`, `CSI_PING_INTERVAL`로 변경), CSI 수신율을 10초마다 로그로 남긴다.
@@ -64,7 +99,8 @@ TLS나 계정 없이 외부 브로커로 보내면 `alerter.py`가 시작할 때
 ```bash
 # opencv 프레임에 라벨 부여
 #   a/s: 현재 프레임 평상시/낙상, A/S: 현재부터 1초(10프레임) 평상시/낙상
-#   d: 1초 건너뛰기, z: 이전, q: 종료. 라벨은 앞뒤 5초까지 이어 붙으므로 듬성듬성 달아도 된다
+#   d: 1초 건너뛰기, z: 이전, q: 종료. 평상시 라벨은 앞뒤 5초까지 이어 붙지만
+#   낙상 라벨은 1초까지만 이어 붙으므로 낙상 구간은 S로 촘촘히 단다
 uv run src/labeler.py --start "2024-05-01 09:00" --end "2024-05-01 12:00"
 # 저장소 루트에 model.pt 저장 (GPU가 있으면 사용). 기간을 생략하면 전체 데이터
 # (데이터가 없는 공백 구간은 메모리에 펼치지 않으므로 메모리는 실제 데이터 양에 비례)
@@ -73,6 +109,15 @@ uv run src/model.py train --start 2024-05-01 --end 2024-06-01
 uv run src/model.py eval --start 2024-05-01 --end 2024-06-01
 ```
 
+- **입력 특징이 바뀌어(특징 버전 2) 예전 `model.pt`는 불러올 때 거부된다. 다시 학습해야 한다.**
+  위상 채널은 원시 `atan2` 값 대신 패킷별로 보정한 값(서브캐리어 방향 unwrap, 선형 기울기/오프셋 제거)을 쓴다.
+  DB에는 원시 위상이 그대로 저장된다. ESP-IDF LLTF 서브캐리어 순서(0..31, -32..-1)를 가정하며,
+  펌웨어가 다르면 `features.SUBCARRIER_INDEX`를 바꾼다.
+- 학습 구간에 낙상 윈도우가 없거나 검증 손실이 한 번도 유효하지 않으면 오류로 끝나고 기존 `model.pt`는
+  건드리지 않는다. 검증/테스트 구간에 낙상이 없으면 경고하고 recall은 nan으로 나온다.
+- 학습 메모리는 최종 텐서의 약 2배다 (CSI 100만 행 ≈ 2.8시간에 약 1GB). `ts` 순서가 30초 넘게 어긋난
+  CSI 행은 경고와 함께 버린다.
+- `uv run src/model.py bench`는 윈도우 생성과 추론을 합친 시간을 잰다.
 - 입력: (129, 180) = 10ms × 1.8초 윈도우, 채널별 정규화 통계는 `model.pt`에 함께 저장
 - 데이터를 시간 순서로 학습 70% / 검증 15% / 테스트 15%로 나눈다. 구간 경계에 걸친 윈도우는 버려
   겹치는 윈도우가 섞이지 않게 한다. 검증 구간은 early stopping에만 쓰고, 최종 성능은 테스트 구간으로 보고한다.
@@ -135,5 +180,7 @@ uv run src/alerter.py
 uv run pytest
 uv run ruff check src tests
 ```
+
+GitHub Actions(`.github/workflows/ci.yml`)가 같은 테스트와 린트를 돌린다.
 
 의존성을 추가/변경할 때는 `uv add <패키지>` 후 `uv.lock`을 함께 커밋합니다.

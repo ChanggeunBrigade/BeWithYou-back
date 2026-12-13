@@ -1,7 +1,8 @@
 # 오래된 센서 데이터 정리 (src/retention.py). bewithyou-retention.timer가 매일 실행한다.
+# 부팅 직후 시계가 맞기 전에 실행되면(Persistent=true) 기준 시각이 틀리므로 동기화 후에 실행한다.
 [Unit]
 Description=BeWithYou old sensor data cleanup
-After=docker.service
+After=docker.service time-sync.target
 
 [Service]
 Type=oneshot

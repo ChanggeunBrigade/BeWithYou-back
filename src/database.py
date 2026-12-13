@@ -8,6 +8,8 @@ from psycopg2 import sql
 from settings import DB_TIMEZONE, SingletonMeta, config
 
 FETCH_SIZE = 10_000  # 서버 쪽 커서에서 한 번에 가져오는 행 수
+# 오래된 행을 이 길이의 시간 구간씩 나눠 지운다 (CSI 초당 100건이면 구간당 약 6만 행)
+DELETE_BATCH = datetime.timedelta(minutes=10)
 
 
 def time_filter(start, end) -> tuple[sql.Composable, dict]:
@@ -41,13 +43,29 @@ class Database(metaclass=SingletonMeta):
         예전에 만든 DB에도 label.ts(epoch 초) 컬럼을 추가하고, 비어 있으면 라벨을 붙인
         opencv 프레임의 ts로 채운다. 라벨 시각을 `time` 컬럼(DB 시간대에 따라 해석이
         달라짐) 대신 신호와 같은 epoch 기준으로 맞추기 위함이다.
+
+        접속할 때마다 실행되므로 필요한 경우에만 일한다. `alter table`은 컬럼이 없을 때만
+        실행한다 (`add column if not exists`도 ACCESS EXCLUSIVE 잠금을 잡아 fluent-bit의
+        insert와 다른 조회를 막기 때문). 채우는 update도 채울 라벨이 있을 때만 한다.
         """
         with self.conn.cursor() as cursor:
-            cursor.execute("alter table label add column if not exists ts double precision")
             cursor.execute(
-                "update label l set ts = (o.data->>'ts')::float8 from opencv o"
-                " where l.ts is null and o.time = l.time and o.data ? 'ts'"
+                "select exists (select 1 from pg_attribute"
+                " where attrelid = to_regclass('label') and attname = 'ts' and not attisdropped)"
             )
+            if not cursor.fetchone()[0]:
+                cursor.execute("alter table label add column if not exists ts double precision")
+            # 프레임이 이미 지워진 라벨은 ts가 계속 비어 있으므로, 채울 수 있는 라벨이 있을
+            # 때만 update한다 (조회는 opencv(time) 인덱스를 쓰므로 싸다)
+            cursor.execute(
+                "select exists (select 1 from label l join opencv o on o.time = l.time"
+                " where l.ts is null and o.data ? 'ts')"
+            )
+            if cursor.fetchone()[0]:
+                cursor.execute(
+                    "update label l set ts = (o.data->>'ts')::float8 from opencv o"
+                    " where l.ts is null and o.time = l.time and o.data ? 'ts'"
+                )
         self.conn.commit()
 
     def __del__(self):
@@ -127,26 +145,73 @@ class Database(metaclass=SingletonMeta):
             )
         self.conn.commit()
 
-    def delete_old(self, table: str, days: float, keep_labeled_seconds: float | None) -> int:
+    def delete_old(
+        self,
+        table: str,
+        days: float,
+        keep_labeled_seconds: float | None,
+        batch: datetime.timedelta = DELETE_BATCH,
+    ) -> int:
         """
         `time`이 days일보다 오래된 행을 지운다.
+
+        한 번의 거대한 delete 트랜잭션(수천만 행)은 WAL과 잠금을 오래 잡고, 중간에 끊기면
+        처음부터 다시 해야 하므로 batch 길이의 시간 구간씩 나눠 지우고 구간마다 커밋한다.
+        다음 구간은 `time` 인덱스로 남은 가장 오래된 행부터 찾으므로, 라벨 때문에 남긴 행이나
+        데이터가 없는 공백 구간을 매번 훑지 않는다.
 
         :param keep_labeled_seconds: None이 아니면 라벨 앞뒤 이 초 이내의 행은 남긴다
             (학습에 쓰는 신호 데이터 보존)
         :return: 지운 행 수
         """
-        query = sql.SQL("delete from {} t where t.time < localtimestamp - %(age)s").format(
-            sql.Identifier(table)
+        table_id = sql.Identifier(table)
+        delete = sql.SQL("delete from {} t where t.time >= %(lo)s and t.time < %(hi)s").format(
+            table_id
         )
-        params = {"age": datetime.timedelta(days=days)}
+        params: dict = {}
         if keep_labeled_seconds is not None:
-            query += sql.SQL(
+            delete += sql.SQL(
                 " and not exists (select 1 from label l"
                 " where l.time between t.time - %(margin)s and t.time + %(margin)s)"
             )
             params["margin"] = datetime.timedelta(seconds=keep_labeled_seconds)
+        oldest = sql.SQL(
+            "select min(time) from {} where time >= %(after)s and time < %(cutoff)s"
+        ).format(table_id)
+
         with self.conn.cursor() as cursor:
-            cursor.execute(query, params)
-            deleted = cursor.rowcount
+            cursor.execute(
+                "select localtimestamp - %(age)s", {"age": datetime.timedelta(days=days)}
+            )
+            cutoff = cursor.fetchone()[0]
+        self.conn.commit()
+
+        deleted, after = 0, datetime.datetime.min
+        while True:
+            with self.conn.cursor() as cursor:
+                cursor.execute(oldest, {"after": after, "cutoff": cutoff})
+                lo = cursor.fetchone()[0]
+                if lo is None:
+                    break
+                hi = min(lo + batch, cutoff)
+                cursor.execute(delete, {**params, "lo": lo, "hi": hi})
+                deleted += cursor.rowcount
+            self.conn.commit()
+            after = hi
         self.conn.commit()
         return deleted
+
+    def vacuum(self, table: str):
+        """
+        지운 행의 공간을 바로 재사용할 수 있게 한다 (autovacuum은 테이블의 20%가 죽은 행이
+        될 때까지 기다린다). 일반 VACUUM은 insert/조회를 막지 않으며, 디스크를 OS에
+        돌려주지는 않는다 (그건 테이블을 잠그는 VACUUM FULL이 필요).
+        """
+        self.conn.commit()
+        autocommit = self.conn.autocommit
+        self.conn.autocommit = True  # VACUUM은 트랜잭션 안에서 실행할 수 없다
+        try:
+            with self.conn.cursor() as cursor:
+                cursor.execute(sql.SQL("vacuum (analyze) {}").format(sql.Identifier(table)))
+        finally:
+            self.conn.autocommit = autocommit

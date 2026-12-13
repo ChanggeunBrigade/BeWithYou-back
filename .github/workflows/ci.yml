@@ -1,0 +1,45 @@
+# 테스트와 린트. 라즈베리파이 전용 패키지(device extra)는 설치하지 않는다.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths-ignore: ["**.md", "LICENSE.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # 파이썬 버전은 uv가 .python-version(3.11)을 읽어 맞춘다
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # linux x86의 기본 torch 휠은 CUDA 패키지까지 약 5GB를 설치한다. 테스트는 CPU만 쓰므로
+      # uv.lock의 나머지 패키지는 그대로 두고 torch만 같은 버전의 CPU 휠(약 1GB)로 받는다
+      - name: Install dependencies (CPU-only torch)
+        run: |
+          uv venv
+          uv export --frozen --group dev --no-hashes --no-emit-project --prune torch -o requirements-ci.txt
+          uv pip install -r requirements-ci.txt
+          torch_version=$(awk '/^name = "torch"$/ {getline; gsub(/[^0-9.]/, ""); print}' uv.lock)
+          uv pip install "torch==${torch_version}" --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Test
+        run: uv run --no-sync pytest
+
+      - name: Lint
+        run: uv run --no-sync ruff check src tests

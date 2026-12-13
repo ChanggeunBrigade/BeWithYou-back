@@ -1,5 +1,5 @@
 import torch
-from test_dataload import FakeDatabase, make_tables
+from test_dataload import START, FakeDatabase, make_tables
 
 import dataload
 import model
@@ -69,3 +69,70 @@ def test_choose_threshold_prefers_fewer_false_alarms():
     y = torch.tensor([0.0, 0.0, 1.0, 1.0])
     threshold = net.choose_threshold([(x, y)])
     assert 0.6 <= threshold < 0.9
+
+
+def test_old_feature_version_is_refused(tmp_path):
+    import pytest
+
+    net = model.Net()
+    state = net.state_dict()
+    del state["feature_version"]  # 버전 정보가 없는 예전 model.pt
+    torch.save(state, tmp_path / "old.pt")
+    with pytest.raises(RuntimeError, match="다시 학습"):
+        model.Net().load_model(tmp_path / "old.pt")
+
+    state["feature_version"] = torch.tensor(1)
+    torch.save(state, tmp_path / "v1.pt")
+    with pytest.raises(RuntimeError, match="입력 특징 버전"):
+        model.Net().load_model(tmp_path / "v1.pt")
+
+
+def test_failed_training_keeps_existing_model(monkeypatch, tmp_path):
+    import pytest
+
+    tables = make_tables(seconds=20.0, fall_from=10.0)
+    monkeypatch.setattr(dataload.database, "Database", lambda: FakeDatabase(tables))
+    path = tmp_path / "model.pt"
+    monkeypatch.setattr(model, "MODEL_PATH", path)
+    good = model.Net()
+    good.threshold.fill_(0.7)
+    good.save_model()
+    before = path.read_bytes()
+
+    class Broken(model.Net):
+        def forward(self, x):
+            return super().forward(x) * float("nan")
+
+    # 검증 손실이 계속 NaN이면 기존 model.pt를 읽어 성공한 것처럼 보고하지 않는다
+    with pytest.raises(RuntimeError, match="학습에 실패"), pytest.warns(UserWarning):
+        Broken().train_model(max_epochs=2)
+    assert path.read_bytes() == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_missing_falls_are_reported(monkeypatch, tmp_path):
+    import math
+
+    import pytest
+
+    # 낙상이 학습 구간(앞 70%)에만 있는 경우: 검증/테스트 구간에 낙상 윈도우가 없다
+    tables = make_tables(seconds=20.0, fall_from=10.0)
+    tables["label"] = [(ts, int(10.0 <= ts - START < 13.0)) for ts, _ in tables["label"]]
+    monkeypatch.setattr(dataload.database, "Database", lambda: FakeDatabase(tables))
+    monkeypatch.setattr(model, "MODEL_PATH", tmp_path / "model.pt")
+    with pytest.warns(UserWarning) as record:
+        metrics = model.Net().train_model(max_epochs=1)
+    messages = [str(w.message) for w in record]
+    assert any("검증 구간에 낙상" in m for m in messages)
+    assert any("테스트 구간에 낙상" in m for m in messages)
+    assert math.isnan(metrics["recall"])  # 0으로 보고하지 않는다
+
+    tables["label"] = [(ts, 0) for ts, _ in tables["label"]]
+    with pytest.raises(RuntimeError, match="학습 구간에 낙상"):
+        model.Net().train_model(max_epochs=1)
+
+
+def test_bench_times_window_and_inference():
+    result = model.benchmark(n=2)
+    assert set(result) >= {"window", "inference"}
+    assert all(value > 0 for value in result.values())

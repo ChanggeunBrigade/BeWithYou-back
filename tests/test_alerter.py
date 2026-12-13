@@ -1,6 +1,26 @@
-import numpy as np
+import json
 
-from alerter import AUDIO_TOPIC, CSI_TOPIC, AlertThrottle, FallVote, ProblemLog, SignalBuffer
+import numpy as np
+import pytest
+
+from alerter import (
+    AUDIO_TOPIC,
+    CSI_TOPIC,
+    AlertOutbox,
+    AlertThrottle,
+    DeviceStatus,
+    FallVote,
+    ProblemLog,
+    SignalBuffer,
+    alert_properties,
+    alert_topic,
+    broker_security_error,
+    build_alert_payload,
+    build_status_payload,
+    is_loopback_host,
+    status_topic,
+)
+from audio import StreamWatchdog, block_rms
 from features import N_FEATURES, N_SUBCARRIERS, WINDOW_SIZE
 
 START = 1_700_000_000.0
@@ -22,7 +42,8 @@ def test_window_matches_model_input():
     window = buffer.latest_window(now=START + 2.5)
     assert window.shape == (N_FEATURES, WINDOW_SIZE)
     assert np.allclose(window[0], 0.2)  # 오디오 RMS 채널이 맨 앞
-    assert np.allclose(window[1 + N_SUBCARRIERS :], 0.5)
+    # 모든 서브캐리어에 같은 위상은 패킷별 오프셋이므로 위상 보정에서 제거된다
+    assert np.allclose(window[1 + N_SUBCARRIERS :], 0.0, atol=1e-6)
 
 
 def test_not_enough_data():
@@ -103,3 +124,129 @@ def test_single_false_positive_does_not_alert():
     assert [vote.add(True) for _ in range(5)] == [False] * 4 + [True]
     vote.reset()
     assert not vote.add(True)
+
+
+def test_topics_include_device_id():
+    assert alert_topic("pi-1", "bewithyou") == "bewithyou/pi-1/alert"
+    assert status_topic("pi-1", "home") == "home/pi-1/status"
+
+
+def test_alert_payload():
+    payload = json.loads(build_alert_payload("pi-1", START + 0.25).decode("utf-8"))
+    assert payload == {"v": 1, "type": "fall", "device": "pi-1", "ts": START + 0.25}
+
+
+def test_status_payload():
+    payload = json.loads(build_status_payload("pi-1", "degraded", "CSI 데이터 없음", START))
+    assert payload == {
+        "v": 1,
+        "device": "pi-1",
+        "status": "degraded",
+        "reason": "CSI 데이터 없음",
+        "ts": START,
+    }
+    online = json.loads(build_status_payload("pi-1", "online", None, START))
+    assert online["reason"] is None
+    with pytest.raises(ValueError):
+        build_status_payload("pi-1", "broken", None, START)
+
+
+def test_alert_properties_set_expiry():
+    assert alert_properties(60).MessageExpiryInterval == 60
+    assert alert_properties(0).MessageExpiryInterval == 1  # 0이면 만료 없음이 되므로 최소 1초
+
+
+def test_status_waits_for_first_result():
+    status = DeviceStatus(interval=30, degrade_after=5)
+    assert not status.should_publish(0.0)  # 아직 판단 전에는 발행하지 않는다
+    status.ok(1.0)
+    assert status.status == "online"
+    assert status.should_publish(1.0)
+    assert not status.should_publish(1.1)
+
+
+def test_status_degrades_only_after_persistent_problem():
+    status = DeviceStatus(interval=30, degrade_after=5)
+    status.ok(0.0)
+    assert status.should_publish(0.0)
+    status.problem(1.0, "CSI 데이터가 3초 넘게 없음")
+    status.problem(5.0, "CSI 데이터가 3초 넘게 없음")
+    assert status.status == "online"
+    assert not status.should_publish(5.0)
+    status.problem(6.0, "CSI 데이터가 3초 넘게 없음")
+    assert status.status == "degraded"
+    assert status.reason == "CSI 데이터가 3초 넘게 없음"
+    assert status.should_publish(6.0)
+    # degraded가 이어지는 동안 매 루프 발행하지 않는다
+    status.problem(6.1, "오디오 데이터가 3초 넘게 없음")
+    assert not status.should_publish(6.1)
+    assert status.reason == "오디오 데이터가 3초 넘게 없음"  # 다음 하트비트에 담긴다
+    status.ok(7.0)
+    assert status.status == "online" and status.reason is None
+    assert status.should_publish(7.0)
+
+
+def test_brief_problems_do_not_flap():
+    status = DeviceStatus(interval=30, degrade_after=5)
+    status.ok(0.0)
+    status.should_publish(0.0)
+    for t in range(1, 20):
+        status.problem(t, "연속된 1.8초 구간이 아직 없음")
+        status.ok(t + 0.5)
+    assert status.status == "online"
+    assert not status.should_publish(19.5)
+
+
+def test_status_heartbeat_and_force():
+    status = DeviceStatus(interval=30, degrade_after=5)
+    status.ok(0.0)
+    assert status.should_publish(0.0)
+    assert not status.should_publish(29.0)
+    assert status.should_publish(30.0)
+    status.force()  # 재접속 후 Last Will(offline)을 덮어쓴다
+    assert status.should_publish(31.0)
+    assert not status.should_publish(32.0)
+
+
+def test_alert_outbox_drops_stale_alerts():
+    outbox = AlertOutbox(expiry=60)
+    outbox.add(START)
+    outbox.add(START + 50)
+    assert outbox.drop_expired(START + 70) == [START]
+    assert outbox.take(START + 70) == [(START + 50, 40)]  # 남은 유효 시간만큼만 만료 시간을 준다
+    assert outbox.take(START + 70) == []
+
+
+def test_loopback_host():
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("::1")
+    assert is_loopback_host("[::1]")
+    assert not is_loopback_host("osm-oracle.kro.kr")
+    assert not is_loopback_host("100.64.0.1")
+
+
+def test_insecure_external_broker_is_refused():
+    error = broker_security_error("broker.example.com", tls=False, user=None, allow_insecure=False)
+    assert error is not None and "MQTT_ALLOW_INSECURE" in error
+    assert broker_security_error("broker.example.com", True, None, False) is not None
+    assert broker_security_error("broker.example.com", False, "pi", False) is not None
+    assert broker_security_error("broker.example.com", True, "pi", False) is None
+    # 명시적으로 허용했거나 이 기기 안의 브로커면 시작한다
+    assert broker_security_error("broker.example.com", False, None, True) is None
+    assert broker_security_error("localhost", False, None, False) is None
+
+
+def test_audio_block_rms():
+    samples = np.concatenate([np.full(441, 0.5), np.full(441, -0.25), np.ones(10)])
+    assert np.allclose(block_rms(samples, 44100, 0.01), [0.5, 0.25])
+
+
+def test_audio_watchdog():
+    watchdog = StreamWatchdog(now=0.0, timeout=5)
+    assert watchdog.problem(4.0, active=True) is None
+    assert "콜백" in watchdog.problem(6.0, active=True)  # 시작 후 콜백이 한 번도 없음
+    watchdog.beat(6.0)
+    assert watchdog.problem(10.0, active=True) is None
+    assert "스트림" in watchdog.problem(10.0, active=False)
+    assert watchdog.problem(11.5, active=True) is not None
