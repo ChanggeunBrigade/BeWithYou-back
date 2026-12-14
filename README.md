@@ -157,6 +157,36 @@ sudo systemctl daemon-reload && sudo systemctl enable --now tailscale-firewall
 학습용 PC의 `.env`에는 `PSQL_HOST=<TAILSCALE_IP 또는 MagicDNS 이름>`,
 `KAFKA_BOOTSTRAP=<TAILSCALE_IP>:9092`를 넣는다.
 
+## 센서 없이 시험하기 (시뮬레이터)
+
+`tools/simulate.py`는 ESP32와 마이크 없이 가짜 오디오/CSI를 만들어 수집부터 알림까지 전체 경로를
+시험한다. 형식과 타이밍은 실제 수집기와 같고(CSI는 ESP32 시리얼 줄을 만들어 `esp.parse_csi`로 변환,
+패킷 간격 흔들림/누락 포함), 낙상은 일부러 구분하기 쉬운 패턴(큰 충격음 + 빠르고 큰 CSI 변동 후
+누운 자세)으로 넣는다. 충격음만 있는 "문 쾅"과 CSI 움직임만 있는 "앉기"도 섞는다.
+**이 데이터로 학습한 `model.pt`는 가짜 패턴만 외운 것이라 실제 낙상 감지 성능과는 무관하다.**
+
+```bash
+docker compose up -d
+# 과거 2시간 분량을 PostgreSQL에 바로 넣고 라벨까지 단다 (평균 2분마다 낙상)
+uv run tools/simulate.py history --minutes 120
+# 마지막에 출력되는 기간으로 학습
+uv run src/model.py train --start "..." --end "..."
+
+# 실시간으로 fluent-bit(:30000)에 보내며 alerter를 시험한다
+uv run src/alerter.py &
+uv run tools/simulate.py live
+#   fall / slam / sit / walk ... : 다음 동작을 바로 시작
+#   gap csi 6                    : CSI를 6초 끊어 status가 degraded가 되는지 확인
+#   bad                          : 서브캐리어 수가 틀린 CSI 한 건
+mosquitto_sub -h localhost -t 'bewithyou/#' -v   # 알림/상태 확인
+```
+
+방의 정적 다중경로는 `--room`(기본 0)으로 정해지고 `--seed`/`--fall-every`와는 무관하다.
+CSI 모델은 학습한 방에서만 맞으므로 `history`와 `live`에 같은 `--room`을 줘야 알림이 나온다
+(실제 기기도 마찬가지로 설치한 방에서 모은 데이터로 학습해야 한다).
+
+실제 센서 데이터와 섞이지 않도록 시뮬레이터는 따로 띄운 기기(또는 컨테이너)의 DB에서만 쓴다.
+
 ## 개발 환경
 
 의존성은 [uv](https://docs.astral.sh/uv/)로 관리하며 `uv.lock`에 버전이 고정되어 있습니다.
