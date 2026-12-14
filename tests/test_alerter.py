@@ -103,6 +103,8 @@ def test_prune_keeps_recent_data_only():
 
 def test_problem_log_aggregates():
     problems = ProblemLog(interval=10)
+    # monotonic() 값에 따라 (t + 10) - t < 10이 될 수 있어 정확히 표현되는 값으로 고정한다
+    problems.last_flush = 1000.0
     for _ in range(50):
         problems.count("CSI 서브캐리어 수 불일치")
     assert problems.flush(problems.last_flush + 1) == []
