@@ -35,13 +35,13 @@ dev = [
 package = false
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "tools"]
 testpaths = ["tests"]
 filterwarnings = ["ignore:.*is deprecated. Use files\\(\\) instead:DeprecationWarning"]
 
 [tool.ruff]
 line-length = 100
-src = ["src"]
+src = ["src", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
